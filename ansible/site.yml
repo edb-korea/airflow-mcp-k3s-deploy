@@ -1,0 +1,15 @@
+---
+# Apache Airflow 3.4.0 + MCP sidecar (mcp-server-apache-airflow) + DB connectors + nipyapi on k3s.
+#
+#   cd ansible
+#   cp inventory.example.yml inventory.yml                # set the host
+#   ansible-vault create group_vars/airflow/vault.yml     # airflow_admin_password: "<min 12 chars>"
+#   ansible-playbook site.yml --ask-vault-pass
+#
+# Re-running is safe: images are only built when missing (or airflow_rebuild_images: true), and the
+# Pod only restarts when settings, Secrets or the example DAGs actually change.
+- name: Deploy Airflow + MCP sidecar on k3s
+  hosts: airflow
+  become: true
+  roles:
+    - airflow_k3s

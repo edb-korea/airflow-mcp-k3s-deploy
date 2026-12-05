@@ -1,0 +1,4 @@
+# Copy to vault.yml (git-ignored) and encrypt: ansible-vault encrypt group_vars/airflow/vault.yml
+airflow_admin_password: "change-me-min-12-chars"
+# Only with airflow_mcp_ingress: true (generated and kept in the k3s Secret when empty)
+# airflow_mcp_ingress_password: "change-me-too"

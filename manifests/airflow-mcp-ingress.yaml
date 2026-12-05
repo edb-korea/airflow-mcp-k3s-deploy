@@ -1,0 +1,43 @@
+# OPTIONAL: expose the MCP endpoint at https://<public-ip>/airflow-mcp/mcp for remote MCP clients
+# (chat apps such as Open WebUI / LibreChat / Claude), protected by Traefik Basic auth.
+#
+# The MCP server has no authentication of its own and acts as the Airflow user MCP_USERNAME
+# (role MCP_ROLE), so anyone who passes this Basic auth can do what that user can.
+# Restrict the security group to the client IPs and/or use MCP_READ_ONLY=1 / MCP_ROLE=Viewer.
+#
+# Applied by scripts/deploy.sh only with MCP_INGRESS=1. It also creates the Secret
+# airflow-mcp-basic-auth (htpasswd "users" entry) from MCP_INGRESS_USER / MCP_INGRESS_PASSWORD.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: mcp-basic-auth
+  namespace: airflow
+spec:
+  basicAuth:
+    secret: airflow-mcp-basic-auth
+    removeHeader: true # do not forward the credentials to the MCP server
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: mcp-strip-prefix
+  namespace: airflow
+spec:
+  stripPrefix:
+    prefixes: ["/airflow-mcp"]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: airflow-mcp
+  namespace: airflow
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    traefik.ingress.kubernetes.io/router.tls: "true"
+    traefik.ingress.kubernetes.io/router.middlewares: airflow-mcp-basic-auth@kubernetescrd,airflow-mcp-strip-prefix@kubernetescrd
+spec:
+  ingressClassName: traefik
+  rules:
+    - http:
+        paths:
+          - {path: /airflow-mcp, pathType: Prefix, backend: {service: {name: airflow-mcp, port: {name: mcp}}}}

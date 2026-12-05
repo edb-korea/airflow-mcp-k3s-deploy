@@ -1,0 +1,360 @@
+# Apache Airflow 3 + mcp-server-apache-airflow sidecar on k3s.
+#
+# Pod "airflow" (one Pod, shared localhost and volumes):
+#   init  airflow-init   db migrate + fab-db migrate + admin / MCP users
+#         api-server     UI + REST API v2 + task execution API, http://localhost:8080/airflow
+#         scheduler      LocalExecutor: tasks run in this container
+#         dag-processor  parses DAG files
+#         triggerer      deferrable operators
+#         mcp            MCP server, http://localhost:8000/mcp (talks to the API server on localhost)
+# Deployment "airflow-postgres": metadata database (PostgreSQL 17).
+#
+# Secrets are created by scripts/deploy.sh, not stored here:
+#   airflow-env       AIRFLOW__* settings with secrets (DB URL, Fernet key, JWT / API secret keys)
+#                     and optional AIRFLOW_CONN_* connections; loaded by every Airflow container
+#   airflow-users     admin / MCP user passwords (init container and MCP sidecar only)
+#   airflow-postgres  metadata DB password
+# The airflow-example-dags ConfigMap is created by deploy.sh from dags/.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: airflow
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: airflow-postgres-data
+  namespace: airflow
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 5Gi
+---
+# DAG files (subPath dags) and task logs (subPath logs)
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: airflow-data
+  namespace: airflow
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: airflow-postgres
+  namespace: airflow
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: airflow-postgres
+  template:
+    metadata:
+      labels:
+        app: airflow-postgres
+    spec:
+      containers:
+        - name: postgres
+          image: docker.io/library/postgres:17
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: airflow
+            - name: POSTGRES_USER
+              value: airflow
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: airflow-postgres, key: password}
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          resources:
+            requests: {cpu: "100m", memory: "256Mi"}
+            limits: {memory: "1Gi"}
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "airflow", "-d", "airflow"]
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "airflow", "-d", "airflow"]
+            periodSeconds: 30
+            failureThreshold: 6
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql/data}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: airflow-postgres-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: airflow-postgres
+  namespace: airflow
+spec:
+  selector:
+    app: airflow-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: airflow-config
+  namespace: airflow
+data:
+  AIRFLOW__CORE__EXECUTOR: LocalExecutor
+  AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+  AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+  AIRFLOW__CORE__PARALLELISM: "8"
+  AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "True"
+  # Served under /airflow (the Ingress path). deploy.sh replaces the host with the public one.
+  AIRFLOW__API__BASE_URL: "http://localhost:8080/airflow"
+  # Tasks reach the execution API on the same Pod (never through the Ingress)
+  AIRFLOW__CORE__EXECUTION_API_SERVER_URL: "http://localhost:8080/airflow/execution/"
+  AIRFLOW__API__WORKERS: "2"
+  # Trust X-Forwarded-Proto/For from Traefik so redirects keep https (uvicorn; only the Ingress
+  # and the Pod itself reach port 8080)
+  FORWARDED_ALLOW_IPS: "*"
+  # Connection testing (UI "Test" button, MCP tool test_connection) is off by default in Airflow 3;
+  # "Enabled" turns it on (it runs hook code inside the API server)
+  AIRFLOW__CORE__TEST_CONNECTION: "Disabled"
+  AIRFLOW__API__EXPOSE_CONFIG: "True"
+  AIRFLOW__DAG_PROCESSOR__REFRESH_INTERVAL: "60"
+  AIRFLOW__LOGGING__BASE_LOG_FOLDER: /opt/airflow/logs
+  # Admin / MCP user names and the MCP user's role (Admin, Op, User, Viewer). deploy.sh MCP_ROLE
+  ADMIN_USERNAME: admin
+  MCP_USERNAME: mcp
+  MCP_ROLE: Admin
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: airflow
+  namespace: airflow
+spec:
+  replicas: 1 # one Pod: the RWO volume and LocalExecutor are single-node
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: airflow
+  template:
+    metadata:
+      labels:
+        app: airflow
+      annotations:
+        # scripts/deploy.sh puts a checksum of the settings / example DAGs here, so a change
+        # restarts the Pod (ConfigMap / Secret changes alone do not)
+        airflow.edb-korea/config-checksum: "none"
+    spec:
+      securityContext:
+        runAsUser: 50000 # the image's `airflow` user
+        runAsGroup: 0
+        fsGroup: 0
+      initContainers:
+        # Schema migration and users. Idempotent: runs on every Pod start.
+        - name: airflow-init
+          image: &airflow_image airflow-mcp:3.4.0 # built and imported into k3s by scripts/build-on-vm.sh
+          imagePullPolicy: IfNotPresent
+          envFrom: &airflow_env
+            - configMapRef: {name: airflow-config}
+            - secretRef: {name: airflow-env}
+          env:
+            - name: ADMIN_PASSWORD
+              valueFrom: {secretKeyRef: {name: airflow-users, key: admin_password}}
+            - name: MCP_PASSWORD
+              valueFrom: {secretKeyRef: {name: airflow-users, key: mcp_password}}
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              for i in $(seq 1 60); do airflow db check >/dev/null 2>&1 && break; echo "waiting for the metadata DB ($i)"; sleep 5; done
+              airflow db migrate
+              airflow fab-db migrate
+              ensure_user() {  # username password role
+                if airflow users list -o plain 2>/dev/null | awk 'NR>1 {print $2}' | grep -qx "$1"; then
+                  airflow users reset-password -u "$1" -p "$2" >/dev/null && echo "user $1: password set"
+                else
+                  airflow users create -u "$1" -p "$2" -r "$3" -f "$1" -l user -e "$1@airflow.local" >/dev/null && echo "user $1: created ($3)"
+                fi
+              }
+              ensure_user "$ADMIN_USERNAME" "$ADMIN_PASSWORD" Admin
+              ensure_user "$MCP_USERNAME" "$MCP_PASSWORD" "$MCP_ROLE"
+              # Example DAGs: copied (not mounted) into dags/examples. A ConfigMap mounted inside
+              # the DAG folder has ..data symlinks that the DAG processor reports as a loop.
+              mkdir -p /opt/airflow/dags/examples
+              rm -f /opt/airflow/dags/examples/*.py
+              cp -L /opt/airflow/example-dags/*.py /opt/airflow/dags/examples/ 2>/dev/null || true
+              echo "example DAGs: $(ls /opt/airflow/dags/examples | tr '\n' ' ')"
+          resources:
+            requests: {cpu: "100m", memory: "512Mi"}
+            limits: {memory: "1Gi"}
+          volumeMounts:
+            - {name: data, mountPath: /opt/airflow/dags, subPath: dags}
+            - {name: data, mountPath: /opt/airflow/logs, subPath: logs}
+            - {name: example-dags, mountPath: /opt/airflow/example-dags, readOnly: true}
+      containers:
+        - name: api-server
+          image: *airflow_image
+          imagePullPolicy: IfNotPresent
+          args: ["api-server", "--port", "8080", "--proxy-headers"]
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom: *airflow_env
+          resources:
+            requests: {cpu: "200m", memory: "768Mi"}
+            limits: {memory: "2Gi"}
+          startupProbe:
+            httpGet: {path: /airflow/api/v2/monitor/health, port: http}
+            periodSeconds: 10
+            failureThreshold: 60 # first start: up to 10 minutes
+          readinessProbe:
+            httpGet: {path: /airflow/api/v2/monitor/health, port: http}
+            periodSeconds: 20
+            timeoutSeconds: 10
+          livenessProbe:
+            httpGet: {path: /airflow/api/v2/monitor/health, port: http}
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 6
+          volumeMounts: &airflow_mounts
+            - {name: data, mountPath: /opt/airflow/dags, subPath: dags}
+            - {name: data, mountPath: /opt/airflow/logs, subPath: logs}
+
+        - name: scheduler
+          image: *airflow_image
+          imagePullPolicy: IfNotPresent
+          args: ["scheduler"]
+          envFrom: *airflow_env
+          resources:
+            requests: {cpu: "200m", memory: "768Mi"}
+            limits: {memory: "3Gi"} # LocalExecutor: tasks run in this container
+          livenessProbe:
+            exec:
+              command: ["airflow", "jobs", "check", "--job-type", "SchedulerJob", "--local"]
+            initialDelaySeconds: 120
+            periodSeconds: 60
+            timeoutSeconds: 30
+            failureThreshold: 5
+          volumeMounts: *airflow_mounts
+
+        - name: dag-processor
+          image: *airflow_image
+          imagePullPolicy: IfNotPresent
+          args: ["dag-processor"]
+          envFrom: *airflow_env
+          resources:
+            requests: {cpu: "100m", memory: "512Mi"}
+            limits: {memory: "1536Mi"}
+          livenessProbe:
+            exec:
+              command: ["airflow", "jobs", "check", "--job-type", "DagProcessorJob", "--local"]
+            initialDelaySeconds: 120
+            periodSeconds: 60
+            timeoutSeconds: 30
+            failureThreshold: 5
+          volumeMounts: *airflow_mounts
+
+        - name: triggerer
+          image: *airflow_image
+          imagePullPolicy: IfNotPresent
+          args: ["triggerer"]
+          envFrom: *airflow_env
+          resources:
+            requests: {cpu: "50m", memory: "384Mi"}
+            limits: {memory: "1Gi"}
+          livenessProbe:
+            exec:
+              command: ["airflow", "jobs", "check", "--job-type", "TriggererJob", "--local"]
+            initialDelaySeconds: 120
+            periodSeconds: 60
+            timeoutSeconds: 30
+            failureThreshold: 5
+          volumeMounts: *airflow_mounts
+
+        # ---- sidecar: MCP server ------------------------------------------------------------
+        - name: mcp
+          image: airflow-mcp-server:0.2.11 # built and imported into k3s by scripts/build-on-vm.sh
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: mcp
+              containerPort: 8000
+          env:
+            - name: AIRFLOW_BASE_URL
+              value: "http://localhost:8080/airflow"
+            - name: AIRFLOW_USERNAME
+              valueFrom: {configMapKeyRef: {name: airflow-config, key: MCP_USERNAME}}
+            - name: AIRFLOW_PASSWORD
+              valueFrom: {secretKeyRef: {name: airflow-users, key: mcp_password}}
+            - name: AIRFLOW_API_VERSION
+              value: "v2"
+            - name: READ_ONLY
+              value: "false" # "true": read tools only (deploy.sh MCP_READ_ONLY)
+            - name: AIRFLOW_TOKEN_REFRESH_SECONDS
+              value: "1800" # below [api_auth] jwt_expiration_time (default 86400)
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          resources:
+            requests: {cpu: "20m", memory: "96Mi"}
+            limits: {memory: "384Mi"}
+          readinessProbe:
+            tcpSocket: {port: mcp}
+            periodSeconds: 10
+          volumeMounts:
+            - {name: mcp-tmp, mountPath: /tmp}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: airflow-data
+        - name: example-dags
+          configMap:
+            name: airflow-example-dags
+            optional: true
+        - name: mcp-tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: airflow
+  namespace: airflow
+spec:
+  selector:
+    app: airflow
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+# The MCP endpoint itself has no authentication: ClusterIP only. Remote MCP clients use
+# kubectl port-forward, or manifests/airflow-mcp-ingress.yaml (Traefik Basic auth, MCP_INGRESS=1).
+apiVersion: v1
+kind: Service
+metadata:
+  name: airflow-mcp
+  namespace: airflow
+spec:
+  type: ClusterIP
+  selector:
+    app: airflow
+  ports:
+    - name: mcp
+      port: 8000
+      targetPort: mcp

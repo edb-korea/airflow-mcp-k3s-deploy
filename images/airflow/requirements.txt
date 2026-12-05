@@ -1,0 +1,22 @@
+# Extra Python packages for the Airflow image (installed with the official Airflow constraints
+# for this Airflow/Python version, so versions match what Airflow was tested with).
+# Already in apache/airflow:3.4.0: providers postgres / mysql / odbc / common-sql / fab / redis,
+# psycopg2-binary, psycopg 3, mysqlclient, SQLAlchemy 2.
+
+# ---- Airflow DB providers (Hooks / Operators / Connections UI) ----
+apache-airflow-providers-oracle          # oracledb (thin mode: no Oracle Instant Client needed)
+apache-airflow-providers-microsoft-mssql # pymssql
+apache-airflow-providers-mongo           # pymongo
+
+# ---- Python DB drivers ----
+PyMySQL                  # MySQL / MariaDB (pure Python)
+oracledb                 # Oracle
+pymssql                  # SQL Server
+pymongo                  # MongoDB
+clickhouse-connect       # ClickHouse (HTTP 8123)
+clickhouse-driver        # ClickHouse (native 9000)
+ibm-db                   # IBM Db2 (bundles the CLI driver)
+redis                    # Redis
+
+# ---- NiFi control ----
+nipyapi                  # NiFi 2.x REST SDK (nipyapi 1.x)

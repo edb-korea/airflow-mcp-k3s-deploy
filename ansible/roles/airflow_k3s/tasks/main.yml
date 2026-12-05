@@ -1,0 +1,160 @@
+---
+# ---------- 1. pre-flight ----------
+- name: Check required variables
+  ansible.builtin.assert:
+    that:
+      - airflow_admin_password is defined
+      - airflow_admin_password | length >= 12
+      - airflow_mcp_role in ['Admin', 'Op', 'User', 'Viewer']
+    fail_msg: >-
+      airflow_admin_password (min 12 chars, keep it in ansible-vault) is required and
+      airflow_mcp_role must be Admin, Op, User or Viewer.
+    quiet: true
+  no_log: true
+
+- name: Check that k3s is installed
+  ansible.builtin.stat:
+    path: "{{ airflow_k3s_bin }}"
+  register: _af_k3s
+
+- name: Fail when k3s is missing
+  ansible.builtin.fail:
+    msg: "{{ airflow_k3s_bin }} not found. Install k3s first (curl -sfL https://get.k3s.io | sh -) or set airflow_k3s_bin."
+  when: not _af_k3s.stat.exists
+
+- name: Check that the k3s node is Ready
+  ansible.builtin.command: "{{ airflow_k3s_bin }} kubectl get nodes --no-headers"
+  register: _af_nodes
+  changed_when: false
+  failed_when: _af_nodes.rc != 0 or ' Ready ' not in (_af_nodes.stdout + ' ')
+
+# ---------- 2. files ----------
+- name: Create {{ airflow_deploy_dir }}
+  ansible.builtin.file:
+    path: "{{ airflow_deploy_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Copy images, manifests, DAG examples and scripts
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../{{ item }}"
+    dest: "{{ airflow_deploy_dir }}/"
+    owner: root
+    group: root
+    mode: preserve
+  loop:
+    - images
+    - manifests
+    - dags
+    - scripts
+
+# ---------- 3. images ----------
+- name: Check which images are in k3s containerd
+  ansible.builtin.shell: |
+    images="$({{ airflow_k3s_bin }} ctr images ls -q)"
+    echo "$images" | grep -qE '(^|/){{ airflow_image | regex_escape }}$' || echo airflow
+    echo "$images" | grep -qE '(^|/){{ airflow_mcp_image | regex_escape }}$' || echo mcp
+  register: _af_missing
+  changed_when: false
+
+- name: Images to build
+  ansible.builtin.set_fact:
+    _af_build: "{{ ['airflow', 'mcp'] if airflow_rebuild_images | bool else _af_missing.stdout_lines }}"
+
+- name: Check for an image builder (docker / podman)
+  ansible.builtin.shell: for b in docker podman; do command -v "$b" >/dev/null 2>&1 && { echo "$b"; break; }; done; true
+  register: _af_builder
+  changed_when: false
+  when: _af_build | length > 0
+
+- name: Install podman
+  ansible.builtin.package:
+    name: podman
+    state: present
+  when:
+    - _af_build | length > 0
+    - _af_builder.stdout | trim == ''
+    - airflow_install_build_tools | bool
+
+- name: Build images and import them into k3s (build-on-vm.sh; the Airflow image takes ~10 minutes)
+  ansible.builtin.command: "{{ airflow_deploy_dir }}/scripts/build-on-vm.sh"
+  args:
+    chdir: "{{ airflow_deploy_dir }}"
+  environment:
+    ONLY: "{{ '' if _af_build | length > 1 else _af_build[0] }}"
+    AIRFLOW_IMAGE: "{{ airflow_image }}"
+    MCP_IMAGE: "{{ airflow_mcp_image }}"
+    AIRFLOW_VERSION: "{{ airflow_version }}"
+    MCP_SERVER_VERSION: "{{ airflow_mcp_server_version }}"
+    K3S_CTR: "{{ airflow_k3s_bin }} ctr"
+  register: _af_built
+  when: _af_build | length > 0
+
+# ---------- 4. deploy (namespace, Secrets, PostgreSQL, Airflow + MCP, Ingress) ----------
+- name: Check whether Airflow is already deployed
+  ansible.builtin.command: "{{ airflow_k3s_bin }} kubectl -n airflow get deploy airflow -o name"
+  register: _af_existing
+  changed_when: false
+  failed_when: false
+
+- name: Deploy Airflow + MCP sidecar (deploy.sh)
+  ansible.builtin.command: "{{ airflow_deploy_dir }}/scripts/deploy.sh"
+  args:
+    chdir: "{{ airflow_deploy_dir }}"
+  environment:
+    KUBECTL: "{{ airflow_k3s_bin }} kubectl"
+    AIRFLOW_ADMIN_PASSWORD: "{{ airflow_admin_password }}"
+    AIRFLOW_IMAGE: "{{ airflow_image }}"
+    MCP_IMAGE: "{{ airflow_mcp_image }}"
+    MCP_ROLE: "{{ airflow_mcp_role }}"
+    MCP_READ_ONLY: "{{ '1' if airflow_mcp_read_only | bool else '0' }}"
+    INGRESS: "{{ '1' if airflow_ingress | bool else '0' }}"
+    AIRFLOW_PUBLIC_HOST: "{{ airflow_public_host }}"
+    MCP_INGRESS: "{{ '1' if airflow_mcp_ingress | bool else '0' }}"
+    MCP_INGRESS_USER: "{{ airflow_mcp_ingress_user }}"
+    MCP_INGRESS_PASSWORD: "{{ airflow_mcp_ingress_password }}"
+    NIFI_CONNECTION: "{{ airflow_nifi_connection }}"
+    ROLLOUT_TIMEOUT: "{{ airflow_rollout_timeout }}"
+  register: _af_deploy
+  no_log: true # the environment holds the passwords
+  failed_when: false
+  # "namespace/airflow configured" is printed on every run; anything else configured/created is a change
+  changed_when: _af_deploy.stdout is regex('^(?!\\s*namespace/).*(configured|created)$', multiline=True)
+
+- name: deploy.sh output
+  ansible.builtin.debug:
+    msg: "{{ (_af_deploy.stdout_lines | default([])) + (_af_deploy.stderr_lines | default([])) }}"
+
+- name: Fail when deploy.sh failed
+  ansible.builtin.fail:
+    msg: "deploy.sh exited with {{ _af_deploy.rc }} (see the output above)"
+  when: _af_deploy.rc != 0
+
+# A rebuilt image with the same tag is not picked up by a running Pod
+- name: Restart Airflow to use the rebuilt images
+  ansible.builtin.shell: |
+    {{ airflow_k3s_bin }} kubectl -n airflow rollout restart deploy/airflow
+    {{ airflow_k3s_bin }} kubectl -n airflow rollout status deploy/airflow --timeout={{ airflow_rollout_timeout }}
+  when:
+    - _af_built is changed
+    - _af_existing.rc == 0
+
+# ---------- 5. verify ----------
+- name: Verify Airflow, the MCP sidecar and the connectors (verify.sh)
+  ansible.builtin.command: "{{ airflow_deploy_dir }}/scripts/verify.sh"
+  environment:
+    KUBECTL: "{{ airflow_k3s_bin }} kubectl"
+  register: _af_verify
+  # right after a rollout the scheduler / dag-processor may still be starting
+  retries: 20
+  delay: 15
+  until: _af_verify.rc == 0
+  changed_when: false
+  when: airflow_run_verify | bool
+
+- name: verify.sh output
+  ansible.builtin.debug:
+    var: _af_verify.stdout_lines
+  when: airflow_run_verify | bool

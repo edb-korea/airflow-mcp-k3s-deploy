@@ -1,0 +1,7 @@
+dist/
+*.tar
+*.tar.gz
+.env
+__pycache__/
+ansible/inventory.yml
+ansible/group_vars/*/vault.yml

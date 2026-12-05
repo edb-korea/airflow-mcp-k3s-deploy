@@ -1,0 +1,38 @@
+---
+# Apache Airflow 3.4.0 + MCP sidecar + Python DB connectors + nipyapi on an existing k3s node.
+# The role copies this repo's images/, manifests/, dags/ and scripts/ to the node and runs the
+# same scripts as the manual install (build-on-vm.sh, deploy.sh, verify.sh), as root.
+
+# UI login "admin". airflow_admin_password is REQUIRED (min 12 chars) - keep it in ansible-vault.
+# airflow_admin_password: "<vault>"
+
+# Where the repo files are copied on the node
+airflow_deploy_dir: /opt/airflow-mcp-k3s-deploy
+airflow_k3s_bin: /usr/local/bin/k3s
+
+# Images (built on the node and imported into k3s containerd)
+airflow_version: "3.4.0"
+airflow_image: "airflow-mcp:{{ airflow_version }}"
+airflow_mcp_server_version: "0.2.11"     # PyPI mcp-server-apache-airflow
+airflow_mcp_image: "airflow-mcp-server:{{ airflow_mcp_server_version }}"
+airflow_rebuild_images: false            # true: rebuild both images and restart even if they exist
+airflow_install_build_tools: true        # install podman when neither docker nor podman exists
+
+# MCP sidecar: Airflow role of the "mcp" user and read-only tool set
+airflow_mcp_role: Admin                  # Admin | Op | User | Viewer
+airflow_mcp_read_only: false
+
+# Ingress (Traefik): UI at https://<airflow_public_host>/airflow
+airflow_ingress: true
+airflow_public_host: ""                  # empty: EC2 public IPv4 from instance metadata, if any
+# MCP for remote chat apps at https://<host>/airflow-mcp/mcp (Traefik Basic auth)
+airflow_mcp_ingress: false
+airflow_mcp_ingress_user: mcp
+airflow_mcp_ingress_password: ""         # empty: generated once and kept in the k3s Secret
+
+# auto: create the Airflow connection nifi_default from the NiFi Secret when namespace "nifi"
+# exists (https://github.com/edb-korea/nifi-mcp-k3s-deploy) | "0": never
+airflow_nifi_connection: auto
+
+airflow_rollout_timeout: 15m
+airflow_run_verify: true
